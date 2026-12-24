@@ -235,7 +235,11 @@ class Bot:
         if len(coin.history) < 3 or curve.virtual_token_reserves <= 0:
             return None
         price = curve.virtual_quote_reserves / curve.virtual_token_reserves
-        window = [h for h in coin.history if slot - h[0] <= HISTORY_WINDOW]
+        # Skip zero-reserve snapshots (a CreateEvent folds in with real
+        # reserve 0): using one as the growth baseline would veto every
+        # newly created coin until that snapshot aged out of the window.
+        window = [h for h in coin.history
+                  if slot - h[0] <= HISTORY_WINDOW and h[1] > 0 and h[2] > 0]
         if len(window) < 3:
             return None
         peak_price = max(h[2] for h in window)
