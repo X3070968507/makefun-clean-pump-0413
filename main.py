@@ -167,12 +167,20 @@ class Bot:
             if curve is not None and curve.virtual_token_reserves > 0:
                 price = curve.virtual_quote_reserves / curve.virtual_token_reserves
                 coin.history.append((slot, curve.real_quote_reserves, price))
-        # Trim windows so memory stays bounded over a 6-hour replay.
+        # Trim windows so memory stays bounded over a 6-hour replay, and
+        # forget coins that went quiet long ago (never ones we hold or have
+        # traded: their entry counts still gate re-entries).  Without this
+        # the per-batch candidate scan grows with every coin ever seen.
         if self.batches % 200 == 0:
             cutoff = slot - HISTORY_WINDOW - FLOW_WINDOW
             for coin in self.coins.values():
                 coin.trades = [t for t in coin.trades if t[0] >= cutoff][-300:]
                 coin.history = [h for h in coin.history if h[0] >= cutoff][-300:]
+            stale = [m for m, c in self.coins.items()
+                     if slot - c.last_slot > 3000 and c.entries == 0
+                     and m not in state.positions]
+            for mint in stale:
+                del self.coins[mint]
 
     # -- scoring ------------------------------------------------------------
     def _score(self, state, coin, slot, relaxed):
@@ -370,7 +378,7 @@ class Bot:
                 dd_factor = 0.5
 
         elapsed = slot - (self.first_slot if self.first_slot is not None else slot)
-        if elapsed < WARMUP_SLOTS or slot - self.last_entry_slot < ENTRY_GAP_SLOTS:
+        if elapsed < WARMUP_SLOTS:
             return orders
         if state.committed_position_count() >= state.hello["caps"]["max_open_positions"]:
             return orders
@@ -380,6 +388,11 @@ class Bot:
             and (elapsed >= PROBE_LATE_SLOTS
                  or slot - self.last_entry_slot >= PROBE_STAGNATION_SLOTS)
         )
+        # Pacing keeps entries deliberate; probe mode may move a little
+        # faster because the guardrail clock, not conviction, is binding.
+        gap = ENTRY_GAP_SLOTS // 3 if probe_needed else ENTRY_GAP_SLOTS
+        if slot - self.last_entry_slot < gap:
+            return orders
 
         best = None  # (score, mint, stake_lamports)
         for mint in sorted(self.coins):
@@ -395,7 +408,10 @@ class Bot:
                 continue
             score, stake_sol = scored
             cap = state.max_buy_lamports(mint)
-            stake = min(int(stake_sol * SOL * dd_factor), int(cap * 0.98))
+            # Also never put more than 8% of free cash into one coin, so a
+            # full book of five positions cannot exhaust the account.
+            stake = min(int(stake_sol * SOL * dd_factor), int(cap * 0.98),
+                        int(state.free_cash_lamports() * 0.08))
             if stake < MIN_STAKE_LAMPORTS:
                 continue
             if best is None or score > best[0]:
