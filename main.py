@@ -87,10 +87,14 @@ PROBE_STAKE_SOL = 0.06
 
 def _int(value):
     """Protocol u64 fields arrive as decimal strings; tolerate ints too."""
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 0
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return 0
+    return 0  # bools, floats and anything else are malformed amounts
 
 
 class Coin:
@@ -138,33 +142,47 @@ class Bot:
             self.first_slot = slot
         touched = set()
         for e in batch["events"]:
+            # The shim validates the batch envelope, not each event: a
+            # malformed event must be skipped, never crash the run.
+            if not isinstance(e, dict):
+                continue
             mint = e.get("mint")
-            if not mint:
+            if not isinstance(mint, str) or not mint:
                 continue
             coin = self._coin(mint, slot)
             coin.last_slot = slot
             touched.add(mint)
             kind = e.get("event")
+            creator = e.get("creator")
+            if not isinstance(creator, str) or not creator:
+                creator = None
             if kind == "CreateEvent":
-                coin.created_slot = e.get("slot", slot)
-                if e.get("creator"):
-                    coin.creator = e["creator"]
+                created = e.get("slot", slot)
+                coin.created_slot = created if type(created) is int else slot
+                if creator:
+                    coin.creator = creator
             elif kind == "TradeEvent":
-                if e.get("creator") and coin.creator is None:
-                    coin.creator = e["creator"]
+                if creator and coin.creator is None:
+                    coin.creator = creator
+                is_buy = e.get("is_buy")
+                if not isinstance(is_buy, bool):
+                    continue
                 amount = _int(e.get("sol_amount")) or _int(e.get("quote_amount"))
-                user = e.get("user") or ""
-                is_buy = bool(e.get("is_buy"))
+                user = e.get("user")
+                if not isinstance(user, str):
+                    user = ""
                 if amount > 0:
                     coin.trades.append((slot, is_buy, amount, user))
-                if coin.creator and user == coin.creator and not is_buy:
-                    coin.creator_sold_slot = slot
+                    if coin.creator and user == coin.creator and not is_buy:
+                        coin.creator_sold_slot = slot
         # Snapshot reserves/price for touched coins (state already folded
         # this batch's events and marks into state.curves).
         for mint in touched:
             curve = state.curves.get(mint)
             coin = self.coins[mint]
-            if curve is not None and curve.virtual_token_reserves > 0:
+            if (curve is not None and curve.virtual_token_reserves > 0
+                    and curve.virtual_quote_reserves > 0
+                    and curve.real_quote_reserves >= 0):
                 price = curve.virtual_quote_reserves / curve.virtual_token_reserves
                 coin.history.append((slot, curve.real_quote_reserves, price))
         # Trim windows so memory stays bounded over a 6-hour replay, and
