@@ -343,14 +343,24 @@ class Bot:
             elif held_slots >= STALE_SLOTS and gain < STALE_MAX_GAIN:
                 reason = "stale"
             if reason:
-                orders.append({"side": "sell", "mint": mint,
-                               "token_amount": holding.token_amount,
-                               "max_slippage_bps": SELL_SLIPPAGE_BPS})
-                coin = self.coins.get(mint)
-                if coin is not None:
-                    coin.last_exit_slot = slot
-                self.held.pop(mint, None)
-        return orders
+                # Urgency order, not mint order: when the per-batch order
+                # cap truncates exits, stop-losses and reserve drains must
+                # go before take-profits and stale time-outs.
+                priority = {
+                    "stop_loss": 0, "reserve_drain": 0,
+                    "giveback": 1, "sell_pressure": 1,
+                    "take_profit": 2, "max_hold": 3, "stale": 3,
+                }[reason]
+                orders.append((priority, mint,
+                               {"side": "sell", "mint": mint,
+                                "token_amount": holding.token_amount,
+                                "max_slippage_bps": SELL_SLIPPAGE_BPS}))
+                # Keep self.held until the position is actually gone (see
+                # reconciliation in on_batch): if this sell is rejected,
+                # the retry must keep the original entry slot/reserve/peak
+                # instead of resetting stale, drain and give-back timers.
+        orders.sort(key=lambda item: (item[0], item[1]))
+        return [order for _, _, order in orders]
 
     def _sell_pressure(self, mint, slot):
         """True when recent flow is sell-dominated by volume and breadth."""
@@ -378,6 +388,18 @@ class Bot:
         self._ingest(state, batch)
         pending_buys = {p.order["mint"] for p in state.pending.values() if p.order["side"] == "buy"}
         pending_sells = {p.order["mint"] for p in state.pending.values() if p.order["side"] == "sell"}
+
+        # A held note is dropped only once the mint is neither held nor
+        # in flight: that is the first batch where an exit (or a rejected
+        # entry) is known to have settled, so the re-entry cooldown runs
+        # from settlement, not from when the sell was merely sent.
+        for mint in list(self.held):
+            if (mint not in state.positions and mint not in pending_buys
+                    and mint not in pending_sells):
+                del self.held[mint]
+                coin = self.coins.get(mint)
+                if coin is not None:
+                    coin.last_exit_slot = slot
 
         orders = self._exits(state, slot, pending_sells)
         max_orders = state.hello["caps"]["max_orders_per_batch"]
