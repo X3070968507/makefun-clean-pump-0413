@@ -120,7 +120,7 @@ class Bot:
         self.held = {}          # mint -> dict(entry_slot, entry_reserve, peak_price)
         self.entered_mints = set()
         self.first_slot = None
-        self.last_entry_slot = -10**9
+        self.last_entry_slot = None  # None until the first entry is sent
         self.peak_equity = 0
         self.batches = 0
 
@@ -383,15 +383,21 @@ class Bot:
         if state.committed_position_count() >= state.hello["caps"]["max_open_positions"]:
             return orders
 
+        # Stagnation is measured from the last entry, or from the first
+        # slot seen when nothing has been entered yet.  (Measuring from a
+        # -inf sentinel would switch probe mode on from the very first
+        # batch, letting relaxed small-stake entries pre-empt strict ones.)
+        stagnation_ref = (self.last_entry_slot if self.last_entry_slot is not None
+                          else self.first_slot)
         probe_needed = (
             len(self.entered_mints) < PROBE_TARGET_COINS
             and (elapsed >= PROBE_LATE_SLOTS
-                 or slot - self.last_entry_slot >= PROBE_STAGNATION_SLOTS)
+                 or slot - stagnation_ref >= PROBE_STAGNATION_SLOTS)
         )
         # Pacing keeps entries deliberate; probe mode may move a little
         # faster because the guardrail clock, not conviction, is binding.
         gap = ENTRY_GAP_SLOTS // 3 if probe_needed else ENTRY_GAP_SLOTS
-        if slot - self.last_entry_slot < gap:
+        if self.last_entry_slot is not None and slot - self.last_entry_slot < gap:
             return orders
 
         best = None  # (score, mint, stake_lamports)
