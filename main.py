@@ -252,6 +252,12 @@ class Bot:
         # A dip is preferred; buying exactly at the peak needs stronger flow.
         if dip < 0.02 and not (buy_share >= 0.75 and len(buyers) >= 12):
             return None
+        # Anti-chase: if price already ran >35% in the last ~150 slots the
+        # easy part of the move is gone and slippage/fees eat the rest,
+        # however good the longer-window numbers look.
+        recent = [h for h in window if slot - h[0] <= 150]
+        if recent and recent[0][2] > 0 and price / recent[0][2] - 1.0 > 0.35:
+            return None
 
         # Weighted score; each term is capped so no single signal dominates.
         dip_quality = max(0.0, 1.0 - abs(dip - 0.08) / 0.14)
@@ -300,6 +306,10 @@ class Bot:
                 reason = "reserve_drain"
             elif held_slots >= MAX_HOLD_SLOTS:
                 reason = "max_hold"
+            elif gain > 0.02 and self._sell_pressure(mint, slot):
+                # Flow has flipped to distribution while we are still green:
+                # bank the gain instead of waiting for the give-back trail.
+                reason = "sell_pressure"
             elif held_slots >= STALE_SLOTS and gain < STALE_MAX_GAIN:
                 reason = "stale"
             if reason:
@@ -311,6 +321,25 @@ class Bot:
                     coin.last_exit_slot = slot
                 self.held.pop(mint, None)
         return orders
+
+    def _sell_pressure(self, mint, slot):
+        """True when recent flow is sell-dominated by volume and breadth."""
+        coin = self.coins.get(mint)
+        if coin is None:
+            return False
+        buy_vol = sell_vol = 0
+        sellers = set()
+        for t_slot, is_buy, amount, user in coin.trades:
+            if slot - t_slot > 300:
+                continue
+            if is_buy:
+                buy_vol += amount
+            else:
+                sell_vol += amount
+                if user:
+                    sellers.add(user)
+        total = buy_vol + sell_vol
+        return total > 0 and sell_vol / total >= 0.70 and len(sellers) >= 4
 
     # -- main callback --------------------------------------------------------
     def on_batch(self, state, batch):
